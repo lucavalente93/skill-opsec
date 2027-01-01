@@ -19,7 +19,7 @@
 sops status [--details | --json]
 sops verify [--quiet] [--json]
 sops stage <git-url|path> --ref <40-hex-sha> [--subpath skills/<name>] [--name <name>]
-sops scan <name|path> [--llm] [--json]
+sops scan <name|path> [--json]
 sops inspect <name|path> [--files-only] [--max-lines 160]
 sops enable <name> [--target global|claude|codex|cursor|opencode|antigravity] [--replace]
 sops quarantine <name> [--target global|claude|codex|cursor|opencode|antigravity] [--replace]

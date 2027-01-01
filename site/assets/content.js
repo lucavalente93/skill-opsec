@@ -197,7 +197,7 @@ window.SOPS_CONTENT = {
 
     auditRules: {
       heading: 'What the scanner flags',
-      intro: 'Every `stage` and `enable` runs the scanner over the whole tree — `SKILL.md`, `references/`, `scripts/`, dotfiles — without following symlinks. A `CRITICAL` finding blocks promotion unless you pass `--allow-risky`. If `skillscan` is on `PATH`, it runs too.',
+      intro: 'Every `stage` and `enable` runs the built-in scanner over the whole tree — `SKILL.md`, `references/`, `scripts/`, dotfiles — without following symlinks. A `CRITICAL` finding blocks promotion unless you pass `--allow-risky`.',
       table: {
         headers: ['Rule', 'Severity', 'Scope', 'Signature'],
         rows: [
@@ -266,7 +266,7 @@ window.SOPS_CONTENT = {
           ['`status`', '`[--details | --json]`', 'Agents, active skills and vault buckets. Details include SHA-256 prefixes and the vault path.'],
           ['`verify`', '`[--quiet] [--json]`', 'Check skills and symlinks against the manifest; exit 1 on drift'],
           ['`stage`', '`<url|path> --ref <sha> [--subpath P] [--name N]`', 'Fetch one commit into the airlock and scan it'],
-          ['`scan`', '`<name|path> [--llm] [--json]`', 'Offline audit of the full tree; exit 1 on critical'],
+          ['`scan`', '`<name|path> [--json]`', 'Offline audit of the full tree; exit 1 on critical'],
           ['`inspect`', '`<name|path> [--files-only] [--max-lines N]`', 'Per-file SHA-256 and `SKILL.md` with hidden Unicode escaped'],
           ['`enable`', '`<name> [--target T] [--agents A,B] [--allow-risky] [--replace]`', 'Scan the skill again, record its file hashes, and make it available to agents as read-only.'],
           ['`quarantine`', '`<name> [--target T] [--replace]`', 'Move to the vault, unlink, keep hash'],

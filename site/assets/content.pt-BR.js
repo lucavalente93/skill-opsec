@@ -149,7 +149,7 @@
 
       auditRules: {
         heading: 'O que a análise sinaliza',
-        intro: '`stage` e `enable` analisam toda a árvore, incluindo `SKILL.md`, `references/`, `scripts/` e arquivos ocultos, sem seguir links simbólicos. Uma ocorrência `CRITICAL` impede a ativação, a menos que você passe `--allow-risky`. O SOPS também executa o `skillscan` quando ele está no `PATH`.',
+        intro: '`stage` e `enable` usam o scanner do SOPS pra analisar toda a árvore, incluindo `SKILL.md`, `references/`, `scripts/` e arquivos ocultos, sem seguir links simbólicos. Uma ocorrência `CRITICAL` impede a ativação, a menos que você passe `--allow-risky`.',
         table: {
           headers: ['Regra', 'Gravidade', 'Escopo', 'Assinatura'],
           rows: [

@@ -17,7 +17,7 @@ The static website lives in `site/`. Set the Vercel project's Root Directory to 
 
 - **POSIX `/bin/sh` hook fast path:** Routine commands can skip starting Python. See the [hook benchmark](#hook-benchmark) for a reproducible measurement.
 - **One vault, agent-specific coverage:** **Claude Code**, **Cursor**, and **Antigravity** have native runtime hooks. The coverage table below lists the filesystem and integrity checks for the other supported paths.
-- **No required npm packages:** The core uses the Python standard library and POSIX shell. Remote staging uses Git, and SkillScan is optional. The built-in scanner flags known patterns for human review.
+- **No required npm packages:** The core uses the Python standard library and POSIX shell. Remote staging uses Git. The built-in scanner flags known patterns for human review.
 - **`-83.3%` in the example catalog:** Parking `22` unused skills reduced modeled catalog lines from `12,896 B` to `2,157 B` and moved `4.45 MB` of companion markdown out of the active directories.
 
 ---

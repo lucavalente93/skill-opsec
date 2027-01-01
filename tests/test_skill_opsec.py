@@ -56,6 +56,19 @@ class SkillOpsecTest(unittest.TestCase):
         self.run_cli("enable", "empty", "--allow-risky", expected=1)
         self.assertTrue((staging / "example/SKILL.md").is_file())
 
+    def test_skill_lifecycle_does_not_invoke_external_scanner(self):
+        external_scanner = self.home / ".local/bin/skillscan"
+        external_scanner.parent.mkdir(parents=True)
+        external_scanner.write_text('#!/bin/sh\ntouch "$HOME/external-scanner-called"\n')
+        external_scanner.chmod(0o700)
+
+        self.run_cli("stage", str(self.source("example")))
+        report = json.loads(self.run_cli("scan", "example", "--json"))
+        self.assertFalse(report["blocked"])
+        self.assertNotIn("skillscan", report)
+        self.run_cli("enable", "example")
+        self.assertFalse((self.home / "external-scanner-called").exists())
+
     def test_codex_drift_is_detected_and_survives_unrelated_enable(self):
         self.run_cli("stage", str(self.source("example")))
         self.run_cli("enable", "example", "--target", "codex")

@@ -66,12 +66,12 @@
       },
       steps: [
         {
-          ...steps[0], label: 'Escolher o commit',
-          caption: 'Identifique o SHA exato de 40 caracteres do commit. O SHA mantém a referência ao mesmo commit mesmo quando branches ou tags apontam para outro.'
+          ...steps[0], label: 'Escolher a versão',
+          caption: 'Abra no GitHub o repositório da skill que você quer revisar. Pegue o dono e o nome do repo na URL e substitua <owner>/<repo> no comando abaixo. Ele consulta o commit mais recente da branch padrão sem baixar a skill. Copie o código de 40 caracteres (o SHA) que aparece à esquerda de HEAD. Você vai usar esse código no próximo passo. Se já tem o SHA completo da versão que quer revisar, pode pular o comando.'
         },
         {
           ...steps[1], label: 'Baixar a skill', tag: '0700 · sem hooks',
-          caption: 'Baixe esse commit com os hooks e submódulos do Git desativados, para uma pasta privada fora da busca dos agentes.'
+          caption: 'Use a mesma URL do repositório e cole o SHA depois de --ref. O SOPS baixa exatamente aquela versão para uma pasta privada, fora do catálogo do agente, com os hooks e submódulos do Git desativados.'
         },
         {
           ...steps[2], label: 'Revisar os arquivos', tag: '0 ocorrências críticas',

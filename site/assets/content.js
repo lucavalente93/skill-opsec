@@ -51,11 +51,11 @@ window.SOPS_CONTENT = {
     steps: [
       {
         key: 'pin',
-        label: 'Pin',
+        label: 'Choose a version',
         zone: 'remote',
         open: [],
         tag: '@ 3f9a1c2…',
-        caption: 'Resolve the exact 40-character commit. Branch names and tags can move; a SHA cannot.',
+        caption: 'Open the GitHub repository that contains the skill you want to review. Replace <owner>/<repo> with the owner and repository name from its URL. The command checks which commit is at the tip of the default branch without downloading the skill. Copy the 40-character ID (the SHA) to the left of HEAD. You’ll use it in the next step. If you already have the full SHA of the commit you want, skip this command.',
         cmd: 'git ls-remote https://github.com/<owner>/<repo>.git HEAD'
       },
       {
@@ -64,7 +64,7 @@ window.SOPS_CONTENT = {
         zone: 'staging',
         open: [1],
         tag: '0700 · hooks off',
-        caption: 'Fetch that commit only, with Git hooks and submodules disabled, into a private folder no agent scans.',
+        caption: 'Use the same repository URL and paste the commit ID after --ref. SOPS downloads that exact version into a private folder outside the agent’s catalog, with Git hooks and submodules disabled.',
         cmd: 'sops stage https://github.com/<owner>/<repo>.git \\\n  --ref <40-char-sha> --subpath skills/<name> --name <name>'
       },
       {

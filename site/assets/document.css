@@ -50,6 +50,18 @@ body { counter-reset: sec; }
 .hero-title .wm-box { border-width: 4px; border-radius: 6px; padding: 0 .08em; }
 .hero-lead { max-width: 27em; font-size: clamp(19px, 2vw, 24px); line-height: 1.5; letter-spacing: -.01em; font-weight: 600; margin-bottom: 22px; }
 .hero-note { max-width: 60ch; font-size: clamp(16px, 1.5vw, 18px); line-height: 1.65; color: var(--ink-2); }
+.hero-clone {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 20px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+}
+.hero-clone .copy-btn { position: static; min-width: 8ch; }
 .hero-start { max-width: 620px; }
 
 /* ------------------------------------------------------------ sections */

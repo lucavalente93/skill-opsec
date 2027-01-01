@@ -1,0 +1,27 @@
+# Local project notes and agent configuration
+/AGENTS.md
+/.agents/
+/.codex/
+/.aws/
+.vercel/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Caches, dependencies and editor files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+node_modules/
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.bak
+*.backup-*

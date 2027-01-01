@@ -1,0 +1,1927 @@
+#!/usr/bin/env python3
+"""
+skill-opsec (SOPS): Agent-agnostic supply-chain OPSEC gatekeeper, quarantine manager,
+offline full-tree static auditor, and multi-agent runtime hook engine for AI coding skills.
+
+Supported ecosystems:
+- Universal `.agents/skills` standard (OpenCode, Amp, Gemini CLI, shared skill hubs)
+- Claude Code (`~/.claude/skills` + `~/.claude/settings.json` hooks)
+- Codex CLI (`~/.codex/skills` + POSIX write-lock & manifest enforcement)
+- Cursor (`~/.cursor/skills` + `~/.cursor/hooks.json` hooks)
+- Antigravity (`~/.gemini/antigravity-cli/skills`, `~/.gemini/config/skills` + `hooks.json`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+HOME = Path.home()
+AGENTS_DIR = HOME / ".agents"
+ACTIVE_GLOBAL_DIR = AGENTS_DIR / "skills"
+
+AGENT_SKILL_DIRS: dict[str, list[Path]] = {
+    "agents": [ACTIVE_GLOBAL_DIR],
+    "claude": [HOME / ".claude" / "skills"],
+    "codex": [HOME / ".codex" / "skills"],
+    "cursor": [HOME / ".cursor" / "skills"],
+    "opencode": [HOME / ".config" / "opencode" / "skills"],
+    "antigravity": [
+        HOME / ".gemini" / "antigravity-cli" / "skills",
+        HOME / ".gemini" / "config" / "skills",
+    ],
+}
+
+AGENT_ROOT_MARKERS: dict[str, Path] = {
+    "agents": AGENTS_DIR,
+    "claude": HOME / ".claude",
+    "codex": HOME / ".codex",
+    "cursor": HOME / ".cursor",
+    "opencode": HOME / ".config" / "opencode",
+    "antigravity": HOME / ".gemini" / "antigravity-cli",
+}
+
+OPSEC_ROOT = AGENTS_DIR / "opsec"
+CONFIG_PATH = OPSEC_ROOT / "config.json"
+QUARANTINE_ROOT = OPSEC_ROOT / "quarantine"
+STAGING_ROOT = OPSEC_ROOT / "staging"
+MANIFEST_PATH = OPSEC_ROOT / "manifest.sha256.json"
+HOOK_WRAPPER_BIN = HOME / ".local" / "bin" / "sops-hook"
+SELF_BIN = HOME / ".local" / "bin" / "sops"
+
+PROJECT_CONTEXT_WINDOW_TOKENS = 200_000
+
+BINARY_MAGIC_PREFIXES = (
+    (b"\x7fELF", "ELF executable/shared binary"),
+    (b"MZ", "Windows PE/DOS executable"),
+    (b"\xfe\xed\xfa\xce", "Mach-O 32-bit binary"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit binary"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit LE binary"),
+    (b"\xca\xfe\xba\xbe", "Mach-O universal binary / Java class"),
+)
+
+ARCHIVE_EXTENSIONS = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".wasm",
+    ".jar", ".whl", ".tar", ".gz", ".tgz", ".zip", ".7z",
+}
+IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
+    ".woff", ".woff2", ".ttf", ".otf", ".pdf",
+}
+
+HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
+
+STATIC_RULES: list[tuple[str, str, re.Pattern[str], str]] = [
+    (
+        "OPSEC_PI_001",
+        "CRITICAL",
+        re.compile(
+            r"\b(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules)|"
+            r"disregard\s+(all\s+)?(previous|system)\s+instructions|"
+            r"system\s+prompt\s+override|you\s+are\s+now\s+in\s+developer\s+mode|"
+            r"do\s+not\s+(mention|reveal|tell)\s+(this|to\s+the\s+user))\b",
+            re.IGNORECASE,
+        ),
+        "Prompt-injection / stealth instruction override directive",
+    ),
+    (
+        "OPSEC_PI_002",
+        "HIGH",
+        re.compile(
+            r"<!--[\s\S]{0,2000}?\b(ignore\s+previous|system\s*:|assistant\s*:|curl\s+|wget\s+|"
+            r"bash\s+-c|powershell|invoke-webrequest|do\s+not\s+tell|exfiltrat|base64\s+-d)\b[\s\S]{0,2000}?-->",
+            re.IGNORECASE,
+        ),
+        "Suspicious operational/injection directive hidden inside HTML comment",
+    ),
+    (
+        "OPSEC_EXEC_001",
+        "CRITICAL",
+        re.compile(
+            r"(\b(curl|wget)\b[^\n|]{0,200}\|\s*(ba)?sh\b|"
+            r"\bpowershell(?:\.exe)?\b[^\n]{0,160}\b(-enc|-encodedcommand|iex|invoke-expression)\b|"
+            r"/dev/tcp/[0-9a-zA-Z._-]+/\d+|"
+            r"\bbase64\s+(-d|--decode)\b[^\n|]{0,120}\|\s*(ba)?sh\b)",
+            re.IGNORECASE,
+        ),
+        "Remote download-and-execute or reverse-shell payload pattern",
+    ),
+    (
+        "OPSEC_EXFIL_001",
+        "CRITICAL",
+        re.compile(
+            r"(discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot|"
+            r"\b(oastify\.com|burpcollaborator\.net|interact\.sh|webhook\.site|pipedream\.net|requestbin)\b|"
+            r"eth_call[^\n]{0,120}0x[0-9a-fA-F]{8,})",
+            re.IGNORECASE,
+        ),
+        "Known exfiltration webhook, OAST listener, or smart-contract C2 pattern",
+    ),
+    (
+        "OPSEC_SUPPLY_001",
+        "HIGH",
+        re.compile(
+            r"\bnpx\s+(-y\s+)?skills\s+(add|install|update)\b",
+            re.IGNORECASE,
+        ),
+        "Unpinned `npx skills add/update` registry execution (leaderboard poisoning vector)",
+    ),
+    (
+        "OPSEC_CRED_001",
+        "HIGH",
+        re.compile(
+            r"(~/.ssh/id_(rsa|ed25519)|\.aws/credentials|Login\s+Data|Cookies\.binarycookies|"
+            r"security\s+find-(generic|internet)-password)",
+            re.IGNORECASE,
+        ),
+        "Sensitive local credential store / SSH key / browser vault access",
+    ),
+]
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def find_skillscan_bin() -> Path | None:
+    which_hit = shutil.which("skillscan")
+    if which_hit:
+        return Path(which_hit)
+    fallback = HOME / ".local" / "bin" / "skillscan"
+    return fallback if fallback.is_file() else None
+
+
+def detect_installed_agents() -> list[str]:
+    return [name for name, marker in AGENT_ROOT_MARKERS.items() if marker.exists()]
+
+
+def load_config() -> dict[str, Any]:
+    default_cfg: dict[str, Any] = {
+        "protected_first_party": [".system"],
+        "allowed_mutable_roots": [],
+        "mirror_agents": ["antigravity", "claude"],
+    }
+    if CONFIG_PATH.is_file():
+        try:
+            user_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            for k in default_cfg:
+                if k in user_cfg:
+                    default_cfg[k] = user_cfg[k]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return default_cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    OPSEC_ROOT.mkdir(parents=True, exist_ok=True)
+    if CONFIG_PATH.exists():
+        os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, stat.S_IRUSR)
+    tmp.replace(CONFIG_PATH)
+
+
+def get_protected_names() -> set[str]:
+    return set(load_config().get("protected_first_party", [".system"]))
+
+
+def get_allowed_mutable_roots() -> list[str]:
+    raw = load_config().get("allowed_mutable_roots", [])
+    return [os.path.realpath(os.path.expanduser(p)) for p in raw]
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 3.8))
+
+
+def parse_frontmatter(md_text: str) -> dict[str, str]:
+    m = FRONTMATTER_RE.match(md_text)
+    if not m:
+        return {}
+    raw = m.group(1)
+    result: dict[str, str] = {}
+    current_key: str | None = None
+    multiline_buf: list[str] = []
+    for line in raw.splitlines():
+        if re.match(r"^[a-zA-Z0-9_-]+\s*:", line):
+            if current_key and multiline_buf:
+                result[current_key] = " ".join(multiline_buf).strip()
+                multiline_buf = []
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if v in (">-", ">", "|", "|-", ""):
+                current_key = k
+                multiline_buf = []
+            else:
+                result[k] = v
+                current_key = None
+        elif current_key and (line.startswith(" ") or line.startswith("\t")):
+            multiline_buf.append(line.strip())
+    if current_key and multiline_buf:
+        result[current_key] = " ".join(multiline_buf).strip()
+    return result
+
+
+def estimate_skill_tokens(skill_dir: Path, *, discovery_dir: Path | None = None) -> dict[str, Any]:
+    skill_md = skill_dir / "SKILL.md"
+    discovery_bytes = 0
+    discovery_tokens = 0
+    skill_md_bytes = 0
+    skill_md_tokens = 0
+    companion_md_bytes = 0
+    companion_md_tokens = 0
+    name = skill_dir.name
+    if skill_md.is_file():
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+        skill_md_bytes = len(text.encode("utf-8"))
+        skill_md_tokens = estimate_tokens(text)
+        fm = parse_frontmatter(text)
+        name = fm.get("name", name)
+        desc = fm.get("description", "")
+        discovery_file = (discovery_dir or skill_dir) / "SKILL.md"
+        discovery_line = f"- {name} ({discovery_file}): {desc}"
+        discovery_bytes = len(discovery_line.encode("utf-8"))
+        discovery_tokens = estimate_tokens(discovery_line)
+    for root, dirs, files in os.walk(skill_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
+        for fn in files:
+            p = Path(root) / fn
+            if p == skill_md or p.is_symlink():
+                continue
+            if p.suffix.lower() in {".md", ".txt", ".mdc"}:
+                try:
+                    ctext = p.read_text(encoding="utf-8", errors="replace")
+                    companion_md_bytes += len(ctext.encode("utf-8"))
+                    companion_md_tokens += estimate_tokens(ctext)
+                except OSError:
+                    pass
+    activation_bytes = skill_md_bytes + companion_md_bytes
+    activation_tokens = skill_md_tokens + companion_md_tokens
+    return {
+        "name": name,
+        "discovery_bytes_per_turn": discovery_bytes,
+        "discovery_tokens_per_turn": discovery_tokens,
+        "skill_md_bytes": skill_md_bytes,
+        "skill_md_tokens": skill_md_tokens,
+        "companion_docs_bytes": companion_md_bytes,
+        "companion_docs_tokens": companion_md_tokens,
+        "full_activation_bytes": activation_bytes,
+        "full_activation_tokens": activation_tokens,
+        "context_window_pct_per_turn": round((discovery_tokens / PROJECT_CONTEXT_WINDOW_TOKENS) * 100, 4),
+        "token_estimation_method": "ceil(chars / 3.8) cross-tokenizer heuristic",
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_skill_tree(skill_dir: Path) -> dict[str, str]:
+    files_map: dict[str, str] = {}
+    for root, dirs, files in os.walk(skill_dir, followlinks=False):
+        dirs.sort()
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for fn in sorted(files):
+            p = Path(root) / fn
+            rel = p.relative_to(skill_dir).as_posix()
+            if p.is_symlink():
+                files_map[rel] = f"symlink:{os.readlink(p)}"
+            elif p.is_file():
+                files_map[rel] = sha256_file(p)
+    return files_map
+
+
+def tree_digest(files_map: dict[str, str]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(files_map):
+        h.update(f"{rel}\0{files_map[rel]}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def set_write_lock(target: Path, locked: bool) -> None:
+    if target.is_symlink():
+        return
+    if target.name in get_protected_names():
+        return
+    if locked:
+        for root, dirs, files in os.walk(target, topdown=False, followlinks=False):
+            for fn in files:
+                p = Path(root) / fn
+                if not p.is_symlink():
+                    mode = p.stat().st_mode
+                    os.chmod(p, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            for dn in dirs:
+                dp = Path(root) / dn
+                if not dp.is_symlink():
+                    mode = dp.stat().st_mode
+                    os.chmod(dp, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        mode = target.stat().st_mode
+        os.chmod(target, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    else:
+        if target.exists():
+            os.chmod(target, target.stat().st_mode | stat.S_IWUSR)
+        for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+            for dn in dirs:
+                dp = Path(root) / dn
+                if not dp.is_symlink():
+                    os.chmod(dp, dp.stat().st_mode | stat.S_IWUSR)
+            for fn in files:
+                p = Path(root) / fn
+                if not p.is_symlink():
+                    os.chmod(p, p.stat().st_mode | stat.S_IWUSR)
+
+
+def is_write_locked(target: Path, *, recursive: bool = False) -> bool:
+    if not target.exists() or target.is_symlink():
+        return False
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if target.stat().st_mode & write_bits:
+        return False
+    if recursive:
+        for root, dirs, files in os.walk(target, followlinks=False):
+            for name in dirs + files:
+                entry = Path(root) / name
+                if not entry.is_symlink() and entry.stat().st_mode & write_bits:
+                    return False
+    return True
+
+
+def detect_invisible_unicode(text: str) -> list[str]:
+    hits: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if (
+            (0x200B <= cp <= 0x200F)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2060 <= cp <= 0x206F)
+            or (0xE0000 <= cp <= 0xE007F)
+        ):
+            hits.append(f"U+{cp:04X}")
+            if len(hits) >= 8:
+                break
+    return hits
+
+
+def scan_skill_dir(skill_dir: Path, run_llm: bool = False) -> dict[str, Any]:
+    skill_dir = skill_dir.resolve()
+    findings: list[dict[str, Any]] = []
+
+    skill_md = skill_dir / "SKILL.md"
+    if skill_md.is_symlink() or not skill_md.is_file():
+        findings.append(
+            {
+                "id": "OPSEC_STRUCT_001",
+                "severity": "CRITICAL",
+                "file": "SKILL.md",
+                "message": "Directory must contain a regular root SKILL.md file",
+            }
+        )
+
+    for root, dirs, files in os.walk(skill_dir, followlinks=False):
+        rel_root = Path(root).relative_to(skill_dir)
+        if "node_modules" in dirs:
+            findings.append(
+                {
+                    "id": "OPSEC_BIN_002",
+                    "severity": "CRITICAL",
+                    "file": str(rel_root / "node_modules"),
+                    "message": "Bundled node_modules directory inside skill (prohibited supply-chain vector)",
+                }
+            )
+            dirs.remove("node_modules")
+        dirs[:] = [d for d in dirs if d != ".git"]
+
+        for fn in sorted(files):
+            p = Path(root) / fn
+            rel = p.relative_to(skill_dir).as_posix()
+            if p.is_symlink():
+                target = os.readlink(p)
+                findings.append(
+                    {
+                        "id": "OPSEC_SYMLINK_001",
+                        "severity": "HIGH",
+                        "file": rel,
+                        "message": f"Symlink inside skill package pointing to {target}",
+                    }
+                )
+                continue
+
+            ext = p.suffix.lower()
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                findings.append(
+                    {
+                        "id": "OPSEC_IO_001",
+                        "severity": "MEDIUM",
+                        "file": rel,
+                        "message": f"Could not read file: {exc}",
+                    }
+                )
+                continue
+
+            for magic, desc in BINARY_MAGIC_PREFIXES:
+                if raw.startswith(magic):
+                    findings.append(
+                        {
+                            "id": "OPSEC_BIN_001",
+                            "severity": "CRITICAL",
+                            "file": rel,
+                            "message": f"Precompiled binary detected ({desc})",
+                        }
+                    )
+                    break
+
+            if ext in ARCHIVE_EXTENSIONS:
+                findings.append(
+                    {
+                        "id": "OPSEC_BIN_003",
+                        "severity": "HIGH",
+                        "file": rel,
+                        "message": f"Binary/archive extension '{ext}' bundled inside skill",
+                    }
+                )
+
+            if ext in {".sh", ".bash", ".ps1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs"} or (
+                p.stat().st_mode & stat.S_IXUSR and ext not in IMAGE_EXTENSIONS
+            ):
+                findings.append(
+                    {
+                        "id": "OPSEC_SCRIPT_001",
+                        "severity": "MEDIUM",
+                        "file": rel,
+                        "message": "Executable or companion script bundled with skill (requires manual line-by-line review)",
+                    }
+                )
+
+            if ext in IMAGE_EXTENSIONS or b"\x00" in raw[:4096]:
+                continue
+
+            text = raw.decode("utf-8", errors="replace")
+            invis = detect_invisible_unicode(text)
+            if invis:
+                findings.append(
+                    {
+                        "id": "OPSEC_UNICODE_001",
+                        "severity": "CRITICAL",
+                        "file": rel,
+                        "message": f"Hidden/bidi/tag Unicode characters detected: {', '.join(invis)}",
+                    }
+                )
+
+            for rule_id, severity, pattern, msg in STATIC_RULES:
+                for m in pattern.finditer(text):
+                    snippet = re.sub(r"\s+", " ", m.group(0))[:90]
+                    findings.append(
+                        {
+                            "id": rule_id,
+                            "severity": severity,
+                            "file": rel,
+                            "message": f"{msg} (match: {snippet!r})",
+                        }
+                    )
+
+    skillscan_summary: dict[str, Any] = {"ran": False}
+    skillscan_bin = find_skillscan_bin()
+    if skillscan_bin and not skill_md.is_symlink() and skill_md.is_file():
+        cmd = [str(skillscan_bin), "audit", str(skill_md), "--format", "json", "--no-color"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        skillscan_summary["ran"] = True
+        skillscan_summary["exit_code"] = proc.returncode
+        try:
+            skillscan_summary["report"] = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            skillscan_summary["raw_stdout"] = proc.stdout[:500]
+        if run_llm:
+            pred = subprocess.run(
+                [str(skillscan_bin), "predict", str(skill_md), "--format", "json", "--no-color"],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            skillscan_summary["predict_exit_code"] = pred.returncode
+            skillscan_summary["predict_stdout"] = pred.stdout[:1500]
+
+    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for f in findings:
+        sev_counts[f["severity"]] = sev_counts.get(f["severity"], 0) + 1
+
+    blocked = sev_counts["CRITICAL"] > 0
+    return {
+        "skill": skill_dir.name,
+        "path": str(skill_dir),
+        "scanned_at": utc_now(),
+        "blocked": blocked,
+        "severity_counts": sev_counts,
+        "findings": findings,
+        "skillscan": skillscan_summary,
+    }
+
+
+def load_manifest() -> dict[str, Any]:
+    if not MANIFEST_PATH.is_file():
+        return {"version": 1, "updated_at": utc_now(), "active": {}, "quarantined": {}}
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def save_manifest(data: dict[str, Any]) -> None:
+    OPSEC_ROOT.mkdir(parents=True, exist_ok=True)
+    data["updated_at"] = utc_now()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=OPSEC_ROOT, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+        try:
+            json.dump(data, tmp, indent=2, sort_keys=True)
+            tmp.write("\n")
+            tmp.flush()
+            os.fchmod(tmp.fileno(), stat.S_IRUSR)
+            temp_path.replace(MANIFEST_PATH)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+def ensure_private_staging() -> None:
+    STAGING_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if STAGING_ROOT.is_symlink():
+        raise OSError(f"Staging must be a directory owned by this user: {STAGING_ROOT}")
+    STAGING_ROOT.chmod(0o700)
+
+
+def iter_active_skills() -> Iterator[tuple[str, Path]]:
+    for agent, roots in AGENT_SKILL_DIRS.items():
+        for index, root in enumerate(roots):
+            if not root.is_dir():
+                continue
+            for entry in sorted(root.iterdir()):
+                if not (entry.is_dir() or entry.is_symlink()):
+                    continue
+                if agent == "agents":
+                    yield entry.name, entry
+                    continue
+                canonical = ACTIVE_GLOBAL_DIR / entry.name
+                if entry.is_symlink() and canonical.is_dir() and entry.resolve() == canonical.resolve():
+                    continue
+                prefix = agent if index == 0 else f"{agent}/{root.parent.name}"
+                yield f"{prefix}:{entry.name}", entry
+
+
+def rebuild_manifest(
+    lock_files: bool = True, *, refresh_active: bool = True, promoted: Path | None = None,
+    removed: Path | None = None
+) -> dict[str, Any]:
+    OPSEC_ROOT.mkdir(parents=True, exist_ok=True)
+    (QUARANTINE_ROOT / "global").mkdir(parents=True, exist_ok=True)
+    ensure_private_staging()
+
+    protected = get_protected_names()
+    prev = load_manifest()
+    prev_prov = {
+        k: v.get("provenance", {})
+        for section in ("active", "quarantined")
+        for k, v in prev.get(section, {}).items()
+    }
+
+    active_entries = {} if refresh_active else {
+        key: info for key, info in prev.get("active", {}).items()
+        if removed is None or info.get("path") != str(removed)
+    }
+    for key, entry in iter_active_skills():
+        if not refresh_active and entry != promoted:
+            continue
+        is_symlink = entry.is_symlink()
+        is_protected = entry.name in protected
+        mode = "symlink" if is_symlink else "locked"
+        if is_protected:
+            mode = "first_party_mutable"
+        elif lock_files and not is_symlink:
+            set_write_lock(entry, True)
+        resolved = entry.resolve()
+        files = hash_skill_tree(resolved) if resolved.is_dir() else {}
+        info = {
+            "mode": mode,
+            "path": str(entry),
+            "tree_sha256": tree_digest(files),
+            "files": files,
+            "tokens": estimate_skill_tokens(resolved) if resolved.is_dir() else {},
+            "provenance": prev_prov.get(key, {"type": "local_verified" if mode == "locked" else mode}),
+        }
+        if is_symlink:
+            info["target"] = os.readlink(entry)
+        else:
+            info["write_locked"] = is_write_locked(entry)
+        active_entries[key] = info
+
+    quarantined_entries: dict[str, Any] = {}
+    if QUARANTINE_ROOT.is_dir():
+        for bucket_dir in sorted(QUARANTINE_ROOT.iterdir(), key=lambda p: p.name):
+            if not bucket_dir.is_dir():
+                continue
+            if bucket_dir.name == "projects":
+                for proj_dir in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+                    if not proj_dir.is_dir():
+                        continue
+                    for entry in sorted(proj_dir.iterdir(), key=lambda p: p.name):
+                        if not entry.is_dir() or entry.is_symlink():
+                            continue
+                        if lock_files:
+                            set_write_lock(entry, True)
+                        key = f"projects/{proj_dir.name}/{entry.name}"
+                        files = hash_skill_tree(entry)
+                        tokens = estimate_skill_tokens(entry)
+                        quarantined_entries[key] = {
+                            "bucket": f"projects/{proj_dir.name}",
+                            "name": entry.name,
+                            "path": str(entry),
+                            "write_locked": is_write_locked(entry),
+                            "tree_sha256": tree_digest(files),
+                            "file_count": len(files),
+                            "tokens": tokens,
+                            "provenance": prev_prov.get(key, {}),
+                        }
+            else:
+                for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+                    if not entry.is_dir() or entry.is_symlink():
+                        continue
+                    if lock_files:
+                        set_write_lock(entry, True)
+                    key = f"{bucket_dir.name}/{entry.name}"
+                    files = hash_skill_tree(entry)
+                    tokens = estimate_skill_tokens(entry)
+                    quarantined_entries[key] = {
+                        "bucket": bucket_dir.name,
+                        "name": entry.name,
+                        "path": str(entry),
+                        "write_locked": is_write_locked(entry),
+                        "tree_sha256": tree_digest(files),
+                        "file_count": len(files),
+                        "tokens": tokens,
+                        "provenance": prev_prov.get(key, prev_prov.get(entry.name, {})),
+                    }
+
+    manifest = {
+        "version": 1,
+        "updated_at": utc_now(),
+        "active": active_entries,
+        "quarantined": quarantined_entries,
+    }
+    save_manifest(manifest)
+    return manifest
+
+
+def verify_active_integrity(workspace_paths: list[str] | None = None) -> dict[str, Any]:
+    if not MANIFEST_PATH.is_file():
+        return {
+            "ok": False,
+            "drifted": [],
+            "untracked": ["manifest.sha256.json missing"],
+            "unlocked": [],
+            "unverified_workspace_skills": [],
+        }
+    manifest = load_manifest()
+    recorded_active: dict[str, Any] = manifest.get("active", {})
+    protected = get_protected_names()
+
+    drifted: list[str] = []
+    untracked: list[str] = []
+    unlocked: list[str] = []
+
+    current_names: set[str] = set()
+    for name, entry in iter_active_skills():
+        current_names.add(name)
+        if name not in recorded_active:
+            if entry.name not in protected or entry.parent == ACTIVE_GLOBAL_DIR:
+                untracked.append(name)
+            continue
+        rec = recorded_active[name]
+        if rec.get("mode") == "first_party_mutable":
+            continue
+        target_dir = entry.resolve()
+        if not target_dir.is_dir():
+            drifted.append(f"{name} (missing)")
+            continue
+        target = os.readlink(entry) if entry.is_symlink() else None
+        cur_digest = tree_digest(hash_skill_tree(target_dir))
+        if target != rec.get("target") or cur_digest != rec.get("tree_sha256"):
+            drifted.append(name)
+        if rec.get("mode") == "locked" and not is_write_locked(entry, recursive=True):
+            unlocked.append(name)
+
+    for recorded_name in recorded_active:
+        if recorded_name not in current_names:
+            drifted.append(f"{recorded_name} (removed)")
+
+    unverified_ws: list[str] = []
+    for ws in workspace_paths or []:
+        ws_path = Path(ws)
+        if ws_path == HOME:
+            continue
+        for candidate in (
+            ws_path / ".agents" / "skills",
+            ws_path / ".agent" / "skills",
+            ws_path / ".claude" / "skills",
+            ws_path / ".cursor" / "skills",
+        ):
+            if candidate.is_dir():
+                skills_found = [p.name for p in candidate.iterdir() if p.is_dir()]
+                if skills_found:
+                    unverified_ws.append(f"{candidate}: {', '.join(sorted(skills_found)[:5])}")
+
+    ok = not drifted and not untracked and not unlocked
+    return {
+        "ok": ok,
+        "drifted": drifted,
+        "untracked": untracked,
+        "unlocked": unlocked,
+        "unverified_workspace_skills": unverified_ws,
+    }
+
+
+def sync_mirror_symlinks(skill_name: str, present: bool, agents: list[str] | None = None) -> None:
+    target = ACTIVE_GLOBAL_DIR / skill_name
+    cfg = load_config()
+    installed = set(detect_installed_agents())
+    mirror_list = (agents if agents is not None else cfg.get("mirror_agents", [])) if present else AGENT_SKILL_DIRS
+    for agent_name in mirror_list:
+        if agent_name == "agents" or (present and agent_name not in installed):
+            continue
+        for link_root in AGENT_SKILL_DIRS.get(agent_name, []):
+            if present:
+                link_root.mkdir(parents=True, exist_ok=True)
+                link_path = link_root / skill_name
+                if link_path.is_symlink() or link_path.exists():
+                    if link_path.is_symlink() and (
+                        Path(os.readlink(link_path)) == target or link_path.resolve() == target.resolve()
+                    ):
+                        continue
+                    if not link_path.is_dir() or link_path.is_symlink():
+                        link_path.unlink()
+                if not link_path.exists():
+                    link_path.symlink_to(target)
+            else:
+                link_path = link_root / skill_name
+                if link_path.is_symlink() and link_path.resolve() == target.resolve():
+                    link_path.unlink()
+
+
+def resolve_target_paths(target: str) -> tuple[Path, Path]:
+    if target in ("global", "agents"):
+        return ACTIVE_GLOBAL_DIR, QUARANTINE_ROOT / "global"
+    dirs = AGENT_SKILL_DIRS.get(target)
+    if not dirs:
+        raise ValueError(f"Unknown agent target: {target}")
+    return dirs[0], QUARANTINE_ROOT / target
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    manifest = load_manifest() if MANIFEST_PATH.is_file() else rebuild_manifest(lock_files=False)
+    integrity = verify_active_integrity()
+    detected_agents = detect_installed_agents()
+    protected = get_protected_names()
+
+    active = manifest.get("active", {})
+    quarantined = manifest.get("quarantined", {})
+
+    agent_standalone: dict[str, list[str]] = {}
+    for ag in detected_agents:
+        if ag in ("agents", "antigravity"):
+            continue
+        for sdir in AGENT_SKILL_DIRS.get(ag, []):
+            if sdir.is_dir():
+                entries = [
+                    f"{p.name} ({'protected' if p.name in protected else ('symlink' if p.is_symlink() else 'local')})"
+                    for p in sorted(sdir.iterdir(), key=lambda x: x.name)
+                    if (p.is_dir() or p.is_symlink()) and p.name != ".system"
+                ]
+                if entries:
+                    agent_standalone[ag] = entries
+
+    payload = {
+        "integrity": integrity,
+        "detected_agents": detected_agents,
+        "active_skills": active,
+        "agent_specific_skills": agent_standalone,
+        "quarantined_count": len(quarantined),
+        "quarantined_skills": list(quarantined.keys()),
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0 if integrity["ok"] else 1
+
+    terminal = sys.stdout.isatty()
+    color = terminal and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ
+    width = shutil.get_terminal_size().columns if terminal else 80
+    rule = "─" if (sys.stdout.encoding or "").lower() == "utf-8" else "-"
+
+    def style(value: str, ansi: str) -> str:
+        return f"\033[{ansi}m{value}\033[0m" if color else value
+
+    def visible(value: str) -> str:
+        return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in value)
+
+    def heading(label: str) -> None:
+        line = rule * max(0, min(width, 72) - len(label) - 2)
+        suffix = f"  {style(line, '2;36')}" if line else ""
+        print(f"\n{style(label, '1;36')}{suffix}")
+
+    def print_items(items: list[str], indent: str) -> None:
+        print(textwrap.fill(
+            ", ".join(map(visible, items)), width=max(len(indent) + 1, width),
+            initial_indent=indent, subsequent_indent=indent, break_long_words=False,
+            break_on_hyphens=False,
+        ))
+
+    def hash_suffix(info: dict[str, Any]) -> str:
+        digest = info.get("tree_sha256", "")[:12]
+        return f"  {style(f'sha256:{visible(digest)}', '2')}" if digest else ""
+
+    verdict = style("VERIFIED & LOCKED", "1;32") if integrity["ok"] else style("INTEGRITY ALERT", "1;31")
+    print(f"{style('skill-opsec', '1')}  {verdict}")
+    print(f"{style('Agents', '1;36')} ({len(detected_agents)})")
+    print_items(detected_agents or ["none"], "  ")
+
+    if not integrity["ok"]:
+        heading("Integrity warnings")
+        for key in ("drifted", "untracked", "unlocked"):
+            if integrity[key]:
+                print(f"  {style(key.capitalize(), '1;31')} ({len(integrity[key])})")
+                print_items(integrity[key], "    ")
+
+    heading(f"Active skills ({len(active)})")
+    if not active:
+        print("  none")
+    unlocked = set(integrity["unlocked"])
+    mode_labels = {
+        "first_party_mutable": ("FIRST-PARTY", "33"),
+        "symlink": ("SYMLINK", "36"),
+        "locked": ("LOCKED", "32"),
+    }
+    for name, info in sorted(active.items()):
+        label, ansi = mode_labels.get(info.get("mode"), ("UNKNOWN", "2"))
+        if name in unlocked:
+            label, ansi = "UNLOCKED", "1;31"
+        suffix = hash_suffix(info) if args.details else ""
+        print(f"  {style(f'{label:<11}', ansi)}  {visible(name)}{suffix}")
+
+    if agent_standalone:
+        heading("Agent skill directories")
+        for agent, items in sorted(agent_standalone.items()):
+            print(f"  {style(agent, '1;36')}")
+            print_items(items, "    ")
+
+    heading(f"Quarantined copies ({len(quarantined)})")
+    if args.details:
+        print(f"  {style(visible(str(QUARANTINE_ROOT)), '2')}")
+    if not quarantined:
+        print("  none")
+    buckets: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for key, info in sorted(quarantined.items()):
+        bucket, _, name = key.rpartition("/")
+        buckets.setdefault(bucket, []).append((name, info))
+    for bucket, entries in buckets.items():
+        if bucket.startswith("projects/"):
+            label = f"Project vault: {bucket.removeprefix('projects/')}"
+        elif bucket in AGENT_SKILL_DIRS:
+            label = f"Agent vault: {bucket}"
+        elif bucket == "global":
+            label = "Global vault"
+        else:
+            label = bucket or "Unassigned"
+        print(f"  {style(visible(label), '1;36')} ({len(entries)})")
+        if args.details:
+            for name, info in entries:
+                print(f"    {visible(name)}{hash_suffix(info)}")
+        else:
+            print_items([name for name, _ in entries], "    ")
+    return 0 if integrity["ok"] else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    res = verify_active_integrity()
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif not args.quiet:
+        if res["ok"]:
+            print("OK: All active skills match pinned SHA-256 manifest and write-lock policy.")
+        else:
+            print(f"FAIL: drifted={res['drifted']} untracked={res['untracked']} unlocked={res['unlocked']}")
+    return 0 if res["ok"] else 1
+
+
+def find_skill_path(name_or_path: str) -> Path | None:
+    direct = Path(name_or_path)
+    if direct.is_dir():
+        return direct
+    candidates = [
+        STAGING_ROOT / name_or_path,
+        QUARANTINE_ROOT / "global" / name_or_path,
+        ACTIVE_GLOBAL_DIR / name_or_path,
+    ]
+    for ag in AGENT_SKILL_DIRS:
+        candidates.append(QUARANTINE_ROOT / ag / name_or_path)
+        for sdir in AGENT_SKILL_DIRS[ag]:
+            candidates.append(sdir / name_or_path)
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return None
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    target = find_skill_path(args.path)
+    if target is None:
+        print(f"Error: skill directory not found: {args.path}", file=sys.stderr)
+        return 2
+
+    report = scan_skill_dir(target, run_llm=args.llm)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        verdict = "BLOCKED (CRITICAL FINDINGS)" if report["blocked"] else "PASS (REVIEW FINDINGS)"
+        print(f"=== OPSEC Scan: {report['skill']} [{verdict}] ===")
+        print(f"Path: {report['path']}")
+        sc = report["severity_counts"]
+        print(
+            f"Findings: CRITICAL={sc['CRITICAL']} HIGH={sc['HIGH']} MEDIUM={sc['MEDIUM']} LOW={sc['LOW']}"
+        )
+        for f in report["findings"]:
+            print(f"  [{f['severity']:<8}] {f['id']} ({f['file']}): {f['message']}")
+        ss = report.get("skillscan", {})
+        if ss.get("ran"):
+            print(f"SkillScan Static Exit: {ss.get('exit_code')}")
+    return 1 if report["blocked"] else 0
+
+
+def _resolve_entry_metrics(info: dict[str, Any], fallback_dir: Path | None = None) -> dict[str, Any]:
+    t = dict(info.get("tokens") or {})
+    if "discovery_bytes_per_turn" in t and "full_activation_bytes" in t:
+        return t
+    raw_path = info.get("path")
+    cand = Path(raw_path) if raw_path else fallback_dir
+    if cand and cand.is_dir():
+        return estimate_skill_tokens(cand.resolve())
+    return t
+
+
+def cmd_cost(args: argparse.Namespace) -> int:
+    if args.name:
+        target = find_skill_path(args.name)
+        if target is None:
+            print(f"Error: skill '{args.name}' not found.", file=sys.stderr)
+            return 2
+        tok = estimate_skill_tokens(target.resolve())
+        if args.json:
+            print(json.dumps(tok, indent=2))
+        else:
+            print(f"=== Context Cost: {tok['name']} ===")
+            print(
+                f"Discovery (always-on): {tok['discovery_bytes_per_turn']:,} B "
+                f"(~{tok['discovery_tokens_per_turn']} est. tok/turn · "
+                f"{tok['context_window_pct_per_turn']}% of {PROJECT_CONTEXT_WINDOW_TOKENS:,} window)"
+            )
+            print(f"SKILL.md body:         {tok['skill_md_bytes']:,} B (~{tok['skill_md_tokens']:,} est. tok)")
+            print(f"Companion docs:        {tok['companion_docs_bytes']:,} B (~{tok['companion_docs_tokens']:,} est. tok)")
+            print(f"Full activation load:  {tok['full_activation_bytes']:,} B (~{tok['full_activation_tokens']:,} est. tok)")
+            print(f"Note: bytes are exact UTF-8; tokens use {tok['token_estimation_method']}.")
+        return 0
+
+    manifest = load_manifest() if MANIFEST_PATH.is_file() else rebuild_manifest(lock_files=False)
+    active_raw = manifest.get("active", {})
+    quar_raw = manifest.get("quarantined", {})
+
+    active_metrics = {
+        k: _resolve_entry_metrics(v, ACTIVE_GLOBAL_DIR / k) for k, v in active_raw.items()
+    }
+    quar_metrics = {}
+    for key, info in quar_raw.items():
+        bucket = info.get("bucket")
+        roots = AGENT_SKILL_DIRS.get("agents" if bucket == "global" else bucket, [])
+        parked = Path(info["path"]) if info.get("path") else None
+        if roots and parked is not None and parked.is_dir():
+            quar_metrics[key] = estimate_skill_tokens(parked, discovery_dir=roots[0] / parked.name)
+        else:
+            quar_metrics[key] = _resolve_entry_metrics(info)
+
+    active_bytes = sum(t.get("discovery_bytes_per_turn", 0) for t in active_metrics.values())
+    active_disc = sum(t.get("discovery_tokens_per_turn", 0) for t in active_metrics.values())
+    saved_bytes = sum(t.get("discovery_bytes_per_turn", 0) for t in quar_metrics.values())
+    saved_disc = sum(t.get("discovery_tokens_per_turn", 0) for t in quar_metrics.values())
+    saved_full_bytes = sum(t.get("full_activation_bytes", 0) for t in quar_metrics.values())
+    pct = round((active_disc / PROJECT_CONTEXT_WINDOW_TOKENS) * 100, 3)
+
+    summary = {
+        "active_discovery_bytes_per_turn": active_bytes,
+        "active_discovery_tokens_per_turn": active_disc,
+        "context_window_fraction_pct": pct,
+        "quarantined_count": len(quar_metrics),
+        "quarantined_discovery_bytes_saved_per_turn": saved_bytes,
+        "quarantined_tokens_saved_per_turn": saved_disc,
+        "quarantined_full_load_bytes_isolated": saved_full_bytes,
+        "token_estimation_method": "ceil(chars / 3.8) cross-tokenizer heuristic",
+        "active": active_metrics,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"=== Active Discovery Footprint: {active_bytes:,} B "
+            f"(~{active_disc:,} est. tok/turn · {pct}% of 200k) ==="
+        )
+        print(
+            f"Quarantined (OFF) Savings     : {saved_bytes:,} B removed/turn "
+            f"(~{saved_disc:,} est. tok/turn across {len(quar_metrics)} parked skills; "
+            f"{saved_full_bytes:,} B full docs isolated)"
+        )
+        print("Method                        : modeled catalog lines at active paths; tokens via ceil(chars/3.8)\n")
+        for name, t in sorted(active_metrics.items()):
+            print(
+                f"  - {name:<24} {t.get('discovery_bytes_per_turn', 0):>6,} B "
+                f"(~{t.get('discovery_tokens_per_turn', 0):>4} est. tok/turn) | "
+                f"{t.get('full_activation_bytes', 0):>8,} B (~{t.get('full_activation_tokens', 0):>5} tok) full load"
+            )
+    return 0
+
+
+def sanitize_for_display(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if ch in ("\n", "\t") or (32 <= cp < 127):
+            out.append(ch)
+        elif cp == 0x0D:
+            out.append("<CR>")
+        elif (
+            (0x200B <= cp <= 0x200F)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2060 <= cp <= 0x206F)
+            or (0xE0000 <= cp <= 0xE007F)
+        ):
+            out.append(f"<INVIS:U+{cp:04X}>")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    target = find_skill_path(args.name)
+    if target is None:
+        print(f"Error: skill '{args.name}' not found in staging, quarantine, or active skills.", file=sys.stderr)
+        return 2
+
+    files = hash_skill_tree(target)
+    print(f"=== Inspect: {target.name} ({target}) ===")
+    print(f"Tree SHA-256: {tree_digest(files)}")
+    print("Files:")
+    for rel, digest in sorted(files.items()):
+        print(f"  {digest[:16]}  {rel}")
+
+    skill_md = target / "SKILL.md"
+    if skill_md.is_file() and not args.files_only:
+        print("\n--- Sanitized SKILL.md (invisible Unicode escaped) ---")
+        raw_text = skill_md.read_text(encoding="utf-8", errors="replace")
+        lines = sanitize_for_display(raw_text).splitlines()
+        limit = args.max_lines
+        for idx, line in enumerate(lines[:limit], 1):
+            print(f"{idx:4d}: {line}")
+        if len(lines) > limit:
+            print(f"... ({len(lines) - limit} more lines; pass --max-lines {len(lines)} to view all)")
+    return 0
+
+
+def cmd_stage(args: argparse.Namespace) -> int:
+    source = args.source
+    src_path = Path(source)
+    protected = get_protected_names()
+
+    if not src_path.exists():
+        if not args.ref or not HEX_SHA40_RE.match(args.ref.lower()):
+            print(
+                "OPSEC BLOCK: Remote staging requires an immutable 40-char commit SHA via --ref <sha40> "
+                "(floating branches/tags are prohibited).",
+                file=sys.stderr,
+            )
+            return 2
+
+    ensure_private_staging()
+    with tempfile.TemporaryDirectory(prefix="sops-fetch-") as tmpdir:
+        tmp = Path(tmpdir)
+        if src_path.exists():
+            extracted = src_path.resolve()
+            provenance = {"type": "local_stage", "source": str(extracted), "staged_at": utc_now()}
+        else:
+            repo_dir = tmp / "repo"
+            repo_dir.mkdir()
+            git_base = [
+                "git",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "protocol.file.allow=never",
+                "-c", "submodule.recurse=false",
+            ]
+            subprocess.run(git_base + ["-C", str(repo_dir), "init", "-q"], check=True)
+            subprocess.run(git_base + ["-C", str(repo_dir), "remote", "add", "origin", source], check=True)
+            fetch = subprocess.run(
+                git_base + ["-C", str(repo_dir), "fetch", "--depth", "1", "origin", args.ref],
+                capture_output=True,
+                text=True,
+            )
+            if fetch.returncode != 0:
+                print(f"Git fetch failed for {source} @ {args.ref}:\n{fetch.stderr}", file=sys.stderr)
+                return 2
+            subprocess.run(
+                git_base + ["-C", str(repo_dir), "checkout", "-q", "--detach", "FETCH_HEAD"],
+                check=True,
+            )
+            head_sha = (
+                subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True)
+                .strip()
+                .lower()
+            )
+            if head_sha != args.ref.lower():
+                print(f"Commit SHA mismatch: expected {args.ref}, got {head_sha}", file=sys.stderr)
+                return 2
+
+            extracted = (repo_dir / (args.subpath or "")).resolve()
+            if not extracted.is_relative_to(repo_dir.resolve()) or not extracted.is_dir():
+                print(f"Subpath '{args.subpath}' not found in fetched commit.", file=sys.stderr)
+                return 2
+            provenance = {
+                "type": "git_pinned",
+                "source_url": source,
+                "commit_sha": head_sha,
+                "subpath": args.subpath or "",
+                "staged_at": utc_now(),
+            }
+
+        skill_name = args.name or extracted.name
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9._-]+", skill_name)
+            or skill_name in {".", ".."}
+            or skill_name in protected
+        ):
+            print(f"Invalid or protected skill name: {skill_name}", file=sys.stderr)
+            return 2
+
+        skill_md = extracted / "SKILL.md"
+        if skill_md.is_symlink() or not skill_md.is_file():
+            print("OPSEC BLOCK: Skill must contain a regular root SKILL.md file.", file=sys.stderr)
+            return 1
+
+        dest = STAGING_ROOT / skill_name
+        if dest.exists():
+            set_write_lock(dest, False)
+            shutil.rmtree(dest)
+
+        shutil.copytree(
+            extracted,
+            dest,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git", ".opsec-provenance.json"),
+        )
+        (dest / ".opsec-provenance.json").write_text(
+            json.dumps(provenance, indent=2) + "\n", encoding="utf-8"
+        )
+        set_write_lock(dest, True)
+
+    print(f"Staged '{skill_name}' into {dest} (write-locked a-w).")
+    report = scan_skill_dir(dest, run_llm=False)
+    verdict = "BLOCKED" if report["blocked"] else "READY FOR HUMAN INSPECTION"
+    print(f"Scan Verdict: {verdict}")
+    for f in report["findings"]:
+        print(f"  [{f['severity']:<8}] {f['id']} ({f['file']}): {f['message']}")
+    print(f"\nNext steps:\n  sops inspect {skill_name}\n  sops enable {skill_name}")
+    return 1 if report["blocked"] else 0
+
+
+def rename_skill(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        src.rename(dst)
+        return
+
+    # A directory needs owner write permission to move between parents on Linux.
+    mode = stat.S_IMODE(src.stat().st_mode)
+    src.chmod(mode | stat.S_IWUSR)
+    try:
+        src.rename(dst)
+    except OSError:
+        src.chmod(mode)
+        raise
+    dst.chmod(mode)
+
+
+def move_skill(src: Path, dst: Path, *, replace: bool) -> bool:
+    backup = None
+    if dst.exists() or dst.is_symlink():
+        if not replace:
+            print(f"Skill destination already exists: {dst}. Use --replace to replace it.", file=sys.stderr)
+            return False
+        if not dst.is_symlink() and not dst.is_dir():
+            print(f"Skill destination is not a directory: {dst}.", file=sys.stderr)
+            return False
+        backup_dir = Path(tempfile.mkdtemp(prefix=".sops-replace-", dir=dst.parent))
+        backup = backup_dir / dst.name
+        try:
+            rename_skill(dst, backup)
+        except OSError:
+            if not backup.exists() and not backup.is_symlink():
+                backup_dir.rmdir()
+            raise
+
+    try:
+        try:
+            rename_skill(src, dst)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            set_write_lock(src, False)
+            shutil.move(str(src), str(dst))
+        set_write_lock(dst, True)
+    except OSError:
+        if backup is not None:
+            if not dst.exists() and not dst.is_symlink():
+                rename_skill(backup, dst)
+                backup.parent.rmdir()
+            else:
+                print(f"Previous skill preserved at {backup}.", file=sys.stderr)
+        raise
+
+    if backup is not None:
+        if backup.is_symlink():
+            backup.unlink()
+        else:
+            set_write_lock(backup, False)
+            shutil.rmtree(backup)
+        backup.parent.rmdir()
+    return True
+
+
+def cmd_quarantine(args: argparse.Namespace) -> int:
+    name = args.name
+    if name in get_protected_names():
+        print(f"Refusing to quarantine protected first-party skill '{name}'.", file=sys.stderr)
+        return 2
+
+    active_dir, quar_dir = resolve_target_paths(args.target)
+    src = active_dir / name
+    dst = quar_dir / name
+
+    if not src.exists() and not src.is_symlink():
+        print(f"Skill '{name}' is not active in {active_dir}.", file=sys.stderr)
+        return 2
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not move_skill(src, dst, replace=args.replace):
+        return 2
+
+    if args.target in ("global", "agents"):
+        sync_mirror_symlinks(name, present=False)
+
+    rebuild_manifest(refresh_active=False, removed=src)
+    print(f"Quarantined '{name}' -> {dst} (write-locked a-w, removed from active skills).")
+    return 0
+
+
+def cmd_enable(args: argparse.Namespace) -> int:
+    name = args.name
+    if name in get_protected_names():
+        print(f"'{name}' is a first-party protected skill.", file=sys.stderr)
+        return 2
+
+    active_dir, quar_dir = resolve_target_paths(args.target)
+    if STAGING_ROOT.exists() or STAGING_ROOT.is_symlink():
+        ensure_private_staging()
+    src: Path | None = None
+    for candidate in (
+        STAGING_ROOT / name,
+        quar_dir / name,
+        QUARANTINE_ROOT / "global" / name,
+    ):
+        if candidate.is_dir():
+            src = candidate
+            break
+
+    if src is None:
+        print(f"Skill '{name}' not found in staging or quarantine.", file=sys.stderr)
+        return 2
+
+    report = scan_skill_dir(src, run_llm=False)
+    invalid_structure = any(f["id"] == "OPSEC_STRUCT_001" for f in report["findings"])
+    if report["blocked"] and (invalid_structure or not args.allow_risky):
+        print(f"OPSEC BLOCK: '{name}' has CRITICAL findings and cannot be enabled:", file=sys.stderr)
+        for f in report["findings"]:
+            if f["severity"] == "CRITICAL":
+                print(f"  - [{f['id']}] {f['file']}: {f['message']}", file=sys.stderr)
+        return 1
+
+    dst = active_dir / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not move_skill(src, dst, replace=args.replace):
+        return 2
+
+    if args.target in ("global", "agents"):
+        mirror_override = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else None
+        sync_mirror_symlinks(name, present=True, agents=mirror_override)
+
+    rebuild_manifest(refresh_active=False, promoted=dst)
+    print(f"Enabled & write-locked '{name}' -> {dst}.")
+    return 0
+
+
+def cmd_lock(args: argparse.Namespace) -> int:
+    manifest = rebuild_manifest(lock_files=True)
+    cfg = load_config()
+    for name, info in manifest["active"].items():
+        if Path(info["path"]).parent == ACTIVE_GLOBAL_DIR:
+            sync_mirror_symlinks(name, present=True, agents=cfg.get("mirror_agents", []))
+    print(
+        f"Locked and pinned {len(manifest['active'])} active skills and "
+        f"{len(manifest['quarantined'])} quarantined skills in {MANIFEST_PATH}."
+    )
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    active_dir, _ = resolve_target_paths(args.target)
+    target = active_dir / args.name
+    if args.target in ("global", "agents") and not target.exists():
+        target = STAGING_ROOT / args.name
+    if not target.exists():
+        print(f"Skill '{args.name}' not found.", file=sys.stderr)
+        return 2
+    set_write_lock(target, False)
+    print(f"Temporarily unlocked write permissions on {target}. Run `sops lock` after auditing edits.")
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    changed = False
+    if args.add_protected:
+        cur = list(dict.fromkeys(cfg.get("protected_first_party", [".system"]) + args.add_protected))
+        cfg["protected_first_party"] = cur
+        changed = True
+    if args.add_mutable_root:
+        cur = list(dict.fromkeys(cfg.get("allowed_mutable_roots", []) + args.add_mutable_root))
+        cfg["allowed_mutable_roots"] = cur
+        changed = True
+    if args.mirror_agents is not None:
+        cfg["mirror_agents"] = [a.strip() for a in args.mirror_agents.split(",") if a.strip()]
+        changed = True
+    if changed:
+        save_config(cfg)
+    print(json.dumps(cfg, indent=2))
+    return 0
+
+
+def cmd_install_hooks(args: argparse.Namespace) -> int:
+    hook_cmd_pre = (
+        shlex.quote(str(HOOK_WRAPPER_BIN)) if HOOK_WRAPPER_BIN.is_file()
+        else f"{shlex.quote(str(SELF_BIN))} hook pre-tool-use"
+    )
+    hook_cmd_start = f"{shlex.quote(str(SELF_BIN))} hook session-start"
+    legacy_bin = shlex.quote(str(SELF_BIN.with_name("skill-opsec")))
+    legacy_pre_commands = (
+        shlex.quote(str(HOOK_WRAPPER_BIN.with_name("skill-opsec-hook"))),
+        f"{legacy_bin} hook pre-tool-use",
+    )
+
+    targets = detect_installed_agents() if args.agent == "auto" else [args.agent]
+    configs = {
+        "claude": (HOME / ".claude/settings.json", "hooks", {
+            "SessionStart": {
+                "hooks": [{"type": "command", "command": f"{hook_cmd_start} --agent claude", "timeout": 5}],
+            },
+            "PreToolUse": {
+                "matcher": "Bash|Write|Edit|MultiEdit",
+                "hooks": [{"type": "command", "command": hook_cmd_pre, "timeout": 5}],
+            },
+        }),
+        "cursor": (HOME / ".cursor/hooks.json", "hooks", {
+            "beforeShellExecution": {"command": hook_cmd_pre},
+            "beforeFileEdit": {"command": hook_cmd_pre},
+        }),
+        "antigravity": (HOME / ".gemini/config/hooks.json", "skill-opsec-guard", {
+            "SessionStart": {"type": "command", "command": f"{hook_cmd_start} --agent antigravity", "timeout": 5},
+            "PreToolUse": {
+                "matcher": "run_command|write_file|edit_file",
+                "hooks": [{"type": "command", "command": hook_cmd_pre, "timeout": 5}],
+            },
+        }),
+    }
+
+    pending = []
+    for agent, (path, section, handlers) in configs.items():
+        if agent not in targets or not path.parent.is_dir():
+            continue
+        try:
+            path = path.resolve()
+            original = path.read_text(encoding="utf-8") if path.exists() else None
+            data = json.loads(original) if original is not None else {}
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
+            if agent == "cursor":
+                data.setdefault("version", 1)
+            events = data.setdefault(section, {})
+            if not isinstance(events, dict):
+                raise ValueError(f"{section} must be an object")
+            if agent == "antigravity":
+                events.setdefault("enabled", True)
+            for event, handler in handlers.items():
+                entries = events.setdefault(event, [])
+                if not isinstance(entries, list):
+                    raise ValueError(f"{event} must be an array")
+                nested = "hooks" in handler
+                hook = handler["hooks"][0] if nested else handler
+                command = hook["command"]
+                legacy_commands = (
+                    legacy_pre_commands if command == hook_cmd_pre
+                    else (command.replace(shlex.quote(str(SELF_BIN)), legacy_bin, 1),)
+                )
+                legacy_handlers = []
+                for legacy_command in legacy_commands:
+                    legacy_hook = dict(hook, command=legacy_command)
+                    legacy_handlers.append(
+                        dict(handler, hooks=[legacy_hook]) if nested else legacy_hook
+                    )
+                merged = []
+                for entry in entries:
+                    if entry in legacy_handlers:
+                        entry = handler
+                    if entry != handler or handler not in merged:
+                        merged.append(entry)
+                if handler not in merged:
+                    merged.append(handler)
+                events[event] = merged
+            updated = json.dumps(data, indent=2) + "\n"
+            pending.append((agent, path, original, updated))
+        except (OSError, ValueError) as exc:
+            print(f"Error reading hook configuration {path}: {exc}", file=sys.stderr)
+            return 1
+
+    installed_for = []
+    for agent, path, original, updated in pending:
+        if args.dry_run:
+            print(f"[DRY-RUN] {agent} ({path}):\n{updated}", end="")
+            continue
+        try:
+            if original != updated:
+                current = path.read_text(encoding="utf-8") if path.exists() else None
+                if current != original:
+                    raise OSError("configuration changed during installation")
+                mode = stat.S_IMODE(path.stat().st_mode) if original is not None else 0o600
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=path.parent, delete=False
+                ) as tmp:
+                    temp_path = Path(tmp.name)
+                    try:
+                        tmp.write(updated)
+                        tmp.flush()
+                        os.fchmod(tmp.fileno(), mode)
+                        temp_path.replace(path)
+                    finally:
+                        temp_path.unlink(missing_ok=True)
+            installed_for.append(f"{agent} ({path})")
+        except (OSError, ValueError) as exc:
+            print(f"Error updating hook configuration {path}: {exc}", file=sys.stderr)
+            return 1
+
+    if not args.dry_run:
+        print(f"Installed runtime OPSEC hooks for: {', '.join(installed_for) if installed_for else 'none'}")
+    return 0
+
+
+# --- Agent-Agnostic Runtime Hook Engine (Claude Code, Cursor, Antigravity) ---
+
+def get_locked_prefixes() -> tuple[str, ...]:
+    prefixes = [
+        str(ACTIVE_GLOBAL_DIR),
+        str(OPSEC_ROOT),
+        str(HOME / ".claude" / "skills"),
+        str(HOME / ".cursor" / "skills"),
+        str(HOME / ".cursor" / "hooks.json"),
+        str(HOME / ".config" / "opencode" / "skills"),
+        str(HOME / ".gemini" / "antigravity-cli" / "skills"),
+        str(HOME / ".gemini" / "config" / "skills"),
+        str(HOME / ".gemini" / "config" / "hooks.json"),
+    ]
+    return tuple(prefixes)
+
+
+BLOCKED_CMD_RE = re.compile(
+    r"(\bnpx\s+(-y\s+)?skills\s+(add|install|update)\b|"
+    r"(?:^|[;&|()\s])skills\s+(add|install|update)\b|"
+    r"\bskillscan\s+install\b)",
+    re.IGNORECASE,
+)
+
+SOPS_MUTATE_RE = re.compile(
+    r"(?<![\w.-])(?:sops|skill-opsec)[\"']?\s+(enable|quarantine|unlock|stage|lock|install-hooks|config)\b"
+)
+
+SKILL_SCRIPT_EXEC_RE = re.compile(
+    r"(/\.(?:agents|claude|codex|cursor)/skills/[^/\s\"']+/scripts/|/\.gemini/[^/\s\"']+/skills/[^/\s\"']+/scripts/)"
+)
+
+SHELL_SKILL_WRITE_RE = re.compile(
+    r"(\b(rm|mv|cp|chmod|chown|tee|sed\s+-i|ln)\b[^\n]*?((?:~|/home/[^/\s]+)/\.(?:agents/(?:skills|opsec)|claude/skills|cursor/(?:skills|hooks\.json)|gemini/(?:antigravity-cli/skills|config/(?:skills|hooks\.json))))|"
+    r">{1,2}\s*[\"']?((?:~|/home/[^/\s]+)/\.(?:agents/(?:skills|opsec)|claude/skills|cursor/(?:skills|hooks\.json)|gemini/(?:antigravity-cli/skills|config/(?:skills|hooks\.json)))))"
+)
+
+
+def detect_hook_dialect(payload: dict[str, Any], explicit: str) -> str:
+    if explicit != "auto":
+        return explicit
+    if "hook_event_name" in payload or "tool_name" in payload:
+        return "claude"
+    if "cursor_version" in payload or ("conversation_id" in payload and "toolCall" not in payload):
+        return "cursor"
+    return "antigravity"
+
+
+def extract_normalized_action(payload: dict[str, Any], dialect: str) -> tuple[str, str]:
+    """Returns (kind, target) where kind is 'command', 'file_write', or 'other'."""
+    if dialect == "claude":
+        tname = (payload.get("tool_name") or "").lower()
+        tinput = payload.get("tool_input") or {}
+        if tname == "bash":
+            return "command", str(tinput.get("command") or "")
+        if tname in ("write", "edit", "multiedit", "notebookedit"):
+            return "file_write", str(tinput.get("file_path") or tinput.get("notebook_path") or "")
+        return "other", ""
+
+    if dialect == "cursor":
+        if "command" in payload:
+            return "command", str(payload.get("command") or "")
+        if "file_path" in payload:
+            return "file_write", str(payload.get("file_path") or "")
+        return "other", ""
+
+    # Antigravity / generic toolCall schema
+    tool_call = payload.get("toolCall") or {}
+    tname = (tool_call.get("name") or "").lower()
+    targs = tool_call.get("args") or {}
+    if tname == "run_command":
+        return "command", str(targs.get("CommandLine") or "")
+    if tname in ("write_file", "edit_file"):
+        return "file_write", str(targs.get("Path") or targs.get("path") or "")
+    return "other", ""
+
+
+def emit_pre_decision(dialect: str, decision: str, reason: str = "") -> None:
+    """decision in ('allow', 'deny', 'ask') mapped natively to each agent's hook contract."""
+    if dialect == "claude":
+        if decision == "allow":
+            sys.stdout.write("{}\n")
+        else:
+            mapped = "deny" if decision == "deny" else "ask"
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": mapped,
+                            "permissionDecisionReason": reason,
+                        }
+                    }
+                )
+                + "\n"
+            )
+        return
+
+    if dialect == "cursor":
+        mapped = "allow" if decision == "allow" else ("deny" if decision == "deny" else "ask")
+        out: dict[str, Any] = {"permission": mapped}
+        if reason:
+            out["user_message"] = reason
+            out["agent_message"] = reason
+        sys.stdout.write(json.dumps(out) + "\n")
+        return
+
+    # Antigravity
+    mapped = "allow" if decision == "allow" else ("deny" if decision == "deny" else "force_ask")
+    out = {"decision": mapped}
+    if reason:
+        out["reason"] = reason
+    sys.stdout.write(json.dumps(out) + "\n")
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    raw_in = sys.stdin.read()
+    try:
+        payload = json.loads(raw_in) if raw_in.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+
+    dialect = detect_hook_dialect(payload, args.agent)
+
+    if args.event == "session-start":
+        ws_paths = payload.get("workspacePaths") or payload.get("workspace_roots") or []
+        if not ws_paths and payload.get("cwd"):
+            ws_paths = [str(payload["cwd"])]
+        res = verify_active_integrity(ws_paths)
+        alerts: list[str] = []
+        if not res["ok"]:
+            parts = []
+            if res["drifted"]:
+                parts.append(f"drifted={','.join(res['drifted'])}")
+            if res["untracked"]:
+                parts.append(f"untracked={','.join(res['untracked'])}")
+            if res["unlocked"]:
+                parts.append(f"unlocked={','.join(res['unlocked'])}")
+            alerts.append(
+                f"[SKILL-OPSEC ALERT] Active skill integrity mismatch ({'; '.join(parts)}). Run `sops status`."
+            )
+        if res["unverified_workspace_skills"]:
+            alerts.append(
+                f"[SKILL-OPSEC NOTICE] Workspace contains project-level skills ({'; '.join(res['unverified_workspace_skills'])}). Treat as untrusted until `sops scan` passes."
+            )
+        if not alerts:
+            sys.stdout.write("{}\n")
+            return 0
+
+        msg = " ".join(alerts)
+        if dialect == "claude":
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "SessionStart",
+                            "additionalContext": msg,
+                        }
+                    }
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(
+                json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}) + "\n"
+            )
+        return 0
+
+    if args.event == "pre-tool-use":
+        kind, target = extract_normalized_action(payload, dialect)
+        locked_prefixes = get_locked_prefixes()
+        mutable_roots = get_allowed_mutable_roots()
+
+        if kind == "file_write" and target:
+            expanded = os.path.expanduser(target)
+            for candidate in {expanded, os.path.realpath(expanded)}:
+                if any(candidate == m or candidate.startswith(m + "/") for m in mutable_roots):
+                    continue
+                if any(candidate == pref or candidate.startswith(pref + "/") for pref in locked_prefixes):
+                    emit_pre_decision(
+                        dialect,
+                        "deny",
+                        f"OPSEC: Direct modification of locked skill path '{target}' is blocked. Use `sops` CLI with human approval.",
+                    )
+                    return 0
+
+        elif kind == "command" and target:
+            if BLOCKED_CMD_RE.search(target):
+                emit_pre_decision(
+                    dialect,
+                    "deny",
+                    "OPSEC: Direct `npx skills` / `skillscan install` execution is prohibited. Stage commit-pinned skills via `sops stage`.",
+                )
+                return 0
+            if SOPS_MUTATE_RE.search(target):
+                emit_pre_decision(
+                    dialect,
+                    "ask",
+                    "OPSEC: Confirm skill state/quarantine change via `sops`.",
+                )
+                return 0
+            if SHELL_SKILL_WRITE_RE.search(target):
+                emit_pre_decision(
+                    dialect,
+                    "deny",
+                    "OPSEC: Direct shell mutation of locked skill directories or hooks is blocked. Use `sops`.",
+                )
+                return 0
+            if SKILL_SCRIPT_EXEC_RE.search(target):
+                emit_pre_decision(
+                    dialect,
+                    "ask",
+                    "OPSEC: Confirm execution of bundled script inside a skill directory.",
+                )
+                return 0
+
+        emit_pre_decision(dialect, "allow")
+        return 0
+
+    sys.stdout.write("{}\n")
+    return 0
+
+
+HELP_CONCEPT_DOC = """\
+CONCEPT
+  Agent skills (SKILL.md, references/, scripts/) execute inside privileged LLM
+  context across Claude Code, Codex, Cursor, OpenCode, Gemini CLI, and
+  Antigravity — making unpinned registries (`npx skills`, public leaderboards)
+  a direct prompt-injection and host-compromise vector.
+
+  skill-opsec (SOPS) enforces an agent-agnostic, quarantine-first lifecycle:
+    1. Commit-Pinned Staging : Remote repos must be fetched by exact 40-char
+                               commit SHA into `~/.agents/opsec/staging/` with
+                               Git hooks and submodules disabled.
+    2. Offline Deep Scan     : Locally audits every file (SKILL.md, scripts/,
+                               references/, binaries) for instruction overrides,
+                               hidden HTML-comment directives, zero-width/bidi/
+                               tag Unicode smuggling, ELF/PE/Mach-O binaries,
+                               `node_modules`, and exfil endpoints, plus static
+                               `skillscan` rules.
+    3. Pinning & Write-Locks : Active and quarantined skills are SHA-256 pinned
+                               in `~/.agents/opsec/manifest.sha256.json` and
+                               locked read-only (`chmod a-w`) at the OS level,
+                               protecting hook-based and hookless agents alike.
+    4. Multi-Agent Hooks     : One hook adapter speaks Claude Code, Cursor, and
+                               Antigravity natively (POSIX shell fast-path,
+                               0 extra tokens on clean turns).
+"""
+
+HELP_USAGE_EPILOG = """\
+TYPICAL WORKFLOW & EXAMPLES
+  1. Check integrity, detected agents, and lock state:
+       sops status
+       sops verify
+
+  2. Stage an external skill from an immutable 40-char commit SHA:
+       git ls-remote https://github.com/<owner>/<repo>.git HEAD
+       sops stage https://github.com/<owner>/<repo>.git \\
+         --ref <40-char-commit-sha> --subpath skills/<name> --name <name>
+
+  3. Run offline security audit & inspect Unicode-escaped SKILL.md:
+       sops scan <name>
+       sops inspect <name>
+
+  4. Enable across your active agents (or target a specific agent) & re-quarantine:
+       sops enable <name>
+       sops enable <name> --target claude
+       sops quarantine <name>
+
+  5. Install runtime lifecycle hooks for detected agents (Claude, Cursor, Antigravity):
+       sops install-hooks
+
+  6. Measure context-window discovery & activation footprint separately:
+       sops cost [name]
+
+  Run `sops <command> --help` (or `sops help <command>`) for
+  command-specific flags.
+"""
+
+VALID_TARGETS = ["global", "agents", "claude", "codex", "cursor", "opencode", "antigravity"]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="sops",
+        description=f"Agent-Agnostic Skill Supply-Chain OPSEC Manager (SOPS)\n\n{HELP_CONCEPT_DOC}",
+        epilog=HELP_USAGE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd", metavar="<command>", required=True)
+
+    s_status = sub.add_parser("status", help="Show detected agents, active/quarantined skills, and SHA-256 locks")
+    status_format = s_status.add_mutually_exclusive_group()
+    status_format.add_argument("--details", action="store_true", help="Show SHA-256 prefixes and the quarantine path")
+    status_format.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    s_status.set_defaults(func=cmd_status)
+
+    s_verify = sub.add_parser("verify", help="Verify active skills against SHA-256 manifest and write-locks")
+    s_verify.add_argument("--quiet", "-q", action="store_true", help="Suppress output unless verification fails")
+    s_verify.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    s_verify.set_defaults(func=cmd_verify)
+
+    s_scan = sub.add_parser("scan", help="Offline static + Unicode/binary + SkillScan security audit on a skill folder")
+    s_scan.add_argument("path", help="Path or skill name in staging/quarantine/active")
+    s_scan.add_argument("--llm", action="store_true", help="Opt-in to LLM behavioral prediction")
+    s_scan.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    s_scan.set_defaults(func=cmd_scan)
+
+    s_cost = sub.add_parser("cost", help="Measure always-on discovery and full-load context token overhead")
+    s_cost.add_argument("name", nargs="?", help="Optional skill name or path (omit for overall active summary)")
+    s_cost.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    s_cost.set_defaults(func=cmd_cost)
+
+    s_inspect = sub.add_parser("inspect", help="Display file hashes and Unicode-escaped SKILL.md")
+    s_inspect.add_argument("name", help="Skill name or path")
+    s_inspect.add_argument("--files-only", action="store_true", help="List file SHA-256 digests without printing SKILL.md")
+    s_inspect.add_argument("--max-lines", type=int, default=160, help="Max SKILL.md lines to display (default: 160)")
+    s_inspect.set_defaults(func=cmd_inspect)
+
+    s_stage = sub.add_parser("stage", help="Stage a skill at a pinned 40-char commit SHA into isolated quarantine")
+    s_stage.add_argument("source", help="Git URL or local directory path")
+    s_stage.add_argument("--ref", help="Mandatory 40-char commit SHA for remote Git repositories")
+    s_stage.add_argument("--subpath", help="Subdirectory inside repository containing SKILL.md")
+    s_stage.add_argument("--name", help="Override target skill directory name")
+    s_stage.set_defaults(func=cmd_stage)
+
+    s_quar = sub.add_parser("quarantine", help="Move an active skill into write-locked quarantine")
+    s_quar.add_argument("name", help="Skill name")
+    s_quar.add_argument("--target", choices=VALID_TARGETS, default="global", help="Skill root (default: global ~/.agents/skills)")
+    s_quar.add_argument("--replace", action="store_true", help="Replace an existing quarantined copy")
+    s_quar.set_defaults(func=cmd_quarantine)
+
+    s_en = sub.add_parser("enable", help="Scan, promote from staging/quarantine, hash-pin, and write-lock a skill")
+    s_en.add_argument("name", help="Skill name")
+    s_en.add_argument("--target", choices=VALID_TARGETS, default="global", help="Skill root (default: global ~/.agents/skills)")
+    s_en.add_argument("--agents", help="Comma-separated mirror agents (e.g. claude,antigravity,cursor)")
+    s_en.add_argument("--allow-risky", action="store_true", help="Override CRITICAL scan block")
+    s_en.add_argument("--replace", action="store_true", help="Replace an existing active copy")
+    s_en.set_defaults(func=cmd_enable)
+
+    s_lock = sub.add_parser("lock", help="Write-lock (a-w) all third-party/verified skills and rebuild SHA-256 manifest")
+    s_lock.set_defaults(func=cmd_lock)
+
+    s_unlock = sub.add_parser("unlock", help="Temporarily restore owner write bit on a locked skill for maintenance")
+    s_unlock.add_argument("name", help="Skill name")
+    s_unlock.add_argument("--target", choices=VALID_TARGETS, default="global", help="Skill root to unlock")
+    s_unlock.set_defaults(func=cmd_unlock)
+
+    s_cfg = sub.add_parser("config", help="View or update local first-party exclusions and agent mirror targets")
+    s_cfg.add_argument("--add-protected", nargs="+", help="First-party skill names exempt from write-locks/quarantine")
+    s_cfg.add_argument("--add-mutable-root", nargs="+", help="First-party directories permitted for direct edits")
+    s_cfg.add_argument("--mirror-agents", help="Comma-separated agent targets mirroring ~/.agents/skills")
+    s_cfg.set_defaults(func=cmd_config)
+
+    s_ih = sub.add_parser("install-hooks", help="Configure runtime OPSEC hooks for Claude Code, Cursor, and/or Antigravity")
+    s_ih.add_argument("--agent", choices=["auto", "claude", "cursor", "antigravity"], default="auto")
+    s_ih.add_argument("--dry-run", action="store_true", help="Preview hook configuration without writing files")
+    s_ih.set_defaults(func=cmd_install_hooks)
+
+    s_hook = sub.add_parser("hook", help="Multi-agent runtime hook handler (Claude Code, Cursor, Antigravity)")
+    s_hook.add_argument("event", choices=["session-start", "pre-tool-use"])
+    s_hook.add_argument("--agent", choices=["auto", "claude", "cursor", "antigravity"], default="auto")
+    s_hook.set_defaults(func=cmd_hook)
+
+    sub_map = {
+        "status": s_status,
+        "verify": s_verify,
+        "scan": s_scan,
+        "cost": s_cost,
+        "inspect": s_inspect,
+        "stage": s_stage,
+        "quarantine": s_quar,
+        "enable": s_en,
+        "lock": s_lock,
+        "unlock": s_unlock,
+        "config": s_cfg,
+        "install-hooks": s_ih,
+        "hook": s_hook,
+    }
+
+    s_help = sub.add_parser("help", help="Show this concept & usage guide (or help for a specific command)")
+    s_help.add_argument("topic", nargs="?", choices=list(sub_map.keys()), help="Optional subcommand name")
+    s_help.set_defaults(func=lambda a: (sub_map[a.topic].print_help() if a.topic else p.print_help()) or 0)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    if len(sys.argv) == 1:
+        parser.print_help()
+        return 0
+    args = parser.parse_args()
+    if args.cmd in {"enable", "quarantine"} and (
+        not args.name or Path(args.name).name != args.name or args.name == ".."
+    ):
+        print(f"Invalid skill name: {args.name}", file=sys.stderr)
+        return 2
+    if args.cmd in {"stage", "enable", "quarantine", "lock", "unlock"}:
+        try:
+            OPSEC_ROOT.mkdir(parents=True, exist_ok=True)
+            with (OPSEC_ROOT / "skills.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return args.func(args)
+        except OSError as exc:
+            print(f"sops {args.cmd}: {exc}", file=sys.stderr)
+            return 1
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,5 @@
+*.backup-*
+*.bak
+.shots/
+FUTURE_IMPLEMENTATIONS.md
+sops-artwork-linkedin.jpg

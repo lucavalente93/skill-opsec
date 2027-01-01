@@ -1,0 +1,23 @@
+#!/bin/sh
+# Agent-agnostic PreToolUse / beforeShellExecution fast-path filter.
+# Supports Claude Code, Cursor, and Antigravity hook schemas without spawning
+# Python on normal development commands; delegates to `sops hook` only
+# when SOPS commands or skill and agent configuration paths appear in the payload.
+set -eu
+
+payload=$(cat)
+
+case "$payload" in
+  *sops*|*skills*|*Skills*|*SKILLS*|*opsec*|*.agents*|*.claude*|*.codex*|*.cursor*|*.gemini*|*opencode*|*skillscan*|*hooks.json*|*settings.json*)
+    printf '%s' "$payload" | "${HOME}/.local/bin/sops" hook pre-tool-use
+    ;;
+  *'"hook_event_name"'*|*'"tool_name"'*)
+    printf '{}\n'
+    ;;
+  *'"cursor_version"'*|*'"conversation_id"'*)
+    printf '{"permission":"allow"}\n'
+    ;;
+  *)
+    printf '{"decision":"allow"}\n'
+    ;;
+esac

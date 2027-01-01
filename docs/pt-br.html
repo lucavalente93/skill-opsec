@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>skill-opsec — Revise uma skill antes que seu agente possa usá-la.</title>
+  <meta name="description" content="Revise uma skill antes que seu agente possa usá-la. Escolha o commit. O SOPS baixa essa versão em uma pasta separada para você examinar os arquivos offline. Quando você aprova e ativa a skill, ela aparece no catálogo do agente." />
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./document.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Ir para o conteúdo</a>
+
+  <div class="page-shell">
+    <header class="topbar">
+      <a class="wordmark" href="#top" aria-label="skill-opsec, voltar ao início"><span class="wm-box">skill</span>-opsec</a>
+      <nav class="topbar-nav" aria-label="Seções">
+        <a href="#airlock">Airlock</a>
+        <a href="#xray">raio X</a>
+        <a href="#quarantine">quarentena</a>
+        <a href="#reference">referência</a>
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-pressed="false">papel</button>
+      </nav>
+    </header>
+
+    <div class="doc-layout">
+    <aside class="doc-toc" aria-label="Sumário do documento">
+      <p class="toc-label">Sumário</p>
+      <ol class="toc-list">
+        <li class="nonum"><a href="#top">Visão geral</a></li>
+        <li><a href="#airlock">Airlock</a></li>
+        <li><a href="#xray">Raio X</a></li>
+        <li><a href="#quarantine">Quarentena</a></li>
+        <li><a href="#reference">Referência</a>
+          <ol>
+            <li><a href="#ref-cli">Comandos</a></li>
+            <li><a href="#ref-rules">Regras de análise</a></li>
+            <li><a href="#ref-hooks">Integração por agente</a></li>
+            <li><a href="#ref-quarantine">Tamanho do catálogo</a></li>
+          </ol>
+        </li>
+      </ol>
+    </aside>
+
+    <main id="main">
+      <!-- ===================================================== ACT I — SHOWCASE -->
+      <div class="zone-showcase">
+        <section class="hero" id="top" aria-labelledby="hero-heading">
+          <figure class="plate">
+            <canvas
+            id="hero-ascii"
+            width="2400"
+            height="800"
+            role="img"
+            aria-label="Órbitas em ASCII convergem para uma câmara central com a sigla SOPS."
+            ></canvas>
+          </figure>
+
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <h1 class="hero-title" id="hero-heading"><span class="wm-box">skill</span>-opsec</h1>
+              <p class="hero-lead" id="hero-lead"></p>
+              <p class="hero-note" id="hero-note"></p>
+            </div>
+
+
+          </div>
+        </section>
+
+
+        <!-- AIRLOCK -->
+        <section class="act" id="airlock" aria-labelledby="h-airlock">
+          <header class="act-head">
+            <h2 id="h-airlock"></h2>
+            <p class="act-lede" id="airlock-lede"></p>
+          </header>
+
+          <div class="lock" id="lock" aria-hidden="true">
+            <div class="lock-zone" data-zone="remote"><span class="zone-name"></span><code class="zone-path"></code><span class="slot"></span></div>
+            <div class="lock-door" data-door="1"><i></i><i></i></div>
+            <div class="lock-zone" data-zone="staging"><span class="zone-name"></span><code class="zone-path"></code><span class="slot"></span></div>
+            <div class="lock-door" data-door="2"><i></i><i></i></div>
+            <div class="lock-zone" data-zone="active"><span class="zone-name"></span><code class="zone-path"></code><span class="slot"></span></div>
+            <div class="token" id="lock-token"><span class="token-box">skill</span><span class="token-tag" id="lock-tag"></span></div>
+          </div>
+
+          <div class="stepper" role="tablist" aria-label="Etapas do Airlock" id="lock-steps"></div>
+          <p class="lock-error" id="lock-error" role="alert" aria-live="assertive" hidden></p>
+          <div class="step-panel" id="lock-panel" role="tabpanel">
+            <p class="step-caption" id="lock-caption" aria-live="polite"></p>
+            <div class="cmd-box">
+              <button type="button" class="copy-btn" aria-label="Copiar comando da etapa">copiar</button>
+              <pre id="lock-cmd"></pre>
+            </div>
+          </div>
+          <a href="#ref-cli">Comandos de revisão</a>
+        </section>
+
+        <!-- X-RAY -->
+        <section class="act" id="xray" aria-labelledby="h-xray">
+          <header class="act-head">
+            <p class="eyebrow" id="xray-eyebrow"></p>
+            <h2 id="h-xray"></h2>
+            <p class="act-lede" id="xray-lede"></p>
+          </header>
+
+          <div class="tab-bar" role="tablist" aria-label="Exemplo" id="xray-tabs"></div>
+
+          <div class="xr" id="panel-xray" role="tabpanel">
+            <div class="xr-head">
+              <code id="xray-file"></code>
+              <div class="xr-actions">
+                <span class="verdict" id="xray-verdict"></span>
+                <button type="button" class="copy-btn xr-copy-btn" id="xray-copy" aria-label="Copiar exemplo">copiar</button>
+              </div>
+            </div>
+            <div class="xr-film" id="xray-film" role="region" aria-label="Sequência de bytes sob a lente" tabindex="0">
+              <div class="xr-cells" id="xray-cells"></div>
+              <div class="xr-lens" id="xray-lens" aria-hidden="true"></div>
+            </div>
+            <div class="xr-controls">
+              <label for="xray-slider">Lente</label>
+              <input type="range" id="xray-slider" min="0" max="10" value="0" />
+            </div>
+            <p class="xr-finding" id="xray-finding" aria-live="polite"></p>
+          </div>
+          <a href="#ref-rules">Regras do scanner</a>
+        </section>
+        <!-- QUARANTINE -->
+        <section class="act" id="quarantine" aria-labelledby="h-quarantine">
+          <header class="act-head">
+            <p class="eyebrow" id="quarantine-eyebrow"></p>
+            <h2 id="h-quarantine"></h2>
+            <p class="act-lede" id="quarantine-lede"></p>
+          </header>
+
+          <p id="results">Neste exemplo, colocar 22 das 27 skills em quarentena reduz o catálogo de 12.896 para 2.157 bytes (−83,3%).</p>
+          <div class="vault">
+            <div class="vault-top">
+              <button type="button" class="switch" id="vault-switch" role="switch" aria-checked="true">
+                <span class="switch-label" id="vault-switch-label"></span>
+                <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+                <span class="switch-state" id="vault-switch-state">ligado</span>
+              </button>
+              <p class="vault-delta"><span class="vault-delta-num" id="vault-delta">−83,3%</span> <span class="vault-delta-label">bytes do catálogo</span></p>
+            </div>
+
+            <div class="vault-row">
+              <span class="vault-row-label" id="vault-label-prompt"></span>
+              <div class="vault-bar" id="vault-bar-prompt" aria-hidden="true"></div>
+              <span class="vault-row-num" id="vault-num-prompt"></span>
+            </div>
+            <div class="vault-row">
+              <span class="vault-row-label" id="vault-label-vault"></span>
+              <div class="vault-bar is-vault" id="vault-bar-vault" aria-hidden="true"></div>
+              <span class="vault-row-num" id="vault-num-vault"></span>
+            </div>
+            <p class="vault-hover" id="vault-hover" aria-live="polite"></p>
+          </div>
+
+          <div class="cmd-box">
+            <button type="button" class="copy-btn" aria-label="Copiar comandos de quarentena">copiar</button>
+            <pre id="vault-cmd"></pre>
+          </div>
+          <p class="fine" id="vault-note"></p>
+          <a href="#ref-quarantine">Como o tamanho do catálogo é medido</a>
+        </section>
+
+      </div>
+
+      <!-- ===================================================== ACT II — REFERENCE -->
+      <section class="zone-reference" id="reference" aria-labelledby="h-reference">
+        <header class="ref-lead">
+          <p class="eyebrow" id="reference-eyebrow"></p>
+          <div>
+            <h2 id="h-reference"></h2>
+            <p id="reference-intro"></p>
+          </div>
+        </header>
+
+        <section class="ref-section" id="ref-cli" aria-labelledby="h-ref-cli">
+          <h3 id="h-ref-cli"></h3>
+          <div class="ref-body">
+            <h4>Primeiros passos com o SOPS instalado</h4>
+            <p>Requer Python 3 e shell POSIX. Dispensa pacotes npm.</p>
+            <div class="hero-start">
+              <div class="tab-bar" role="tablist" aria-label="Início rápido">
+                <button type="button" class="tab-btn" role="tab" id="tab-setup-terminal" aria-selected="true" aria-controls="panel-setup-terminal" tabindex="0">Terminal</button>
+                <button type="button" class="tab-btn" role="tab" id="tab-setup-agent" aria-selected="false" aria-controls="panel-setup-agent" tabindex="-1">Prompt para o agente</button>
+              </div>
+              <div id="panel-setup-terminal" role="tabpanel" aria-labelledby="tab-setup-terminal">
+                <div class="cmd-box">
+                  <button type="button" class="copy-btn" aria-label="Copiar comandos do terminal">copiar</button>
+                  <pre id="pre-setup-terminal"></pre>
+                </div>
+              </div>
+              <div id="panel-setup-agent" role="tabpanel" aria-labelledby="tab-setup-agent" hidden>
+                <div class="cmd-box">
+                  <button type="button" class="copy-btn" aria-label="Copiar prompt para o agente">copiar</button>
+                  <pre id="pre-setup-agent"></pre>
+                </div>
+              </div>
+            </div>
+            <div class="playbooks" id="ref-playbooks"></div>
+            <div class="table-wrap" role="region" aria-label="Todos os comandos" tabindex="0">
+              <table class="ref-table" id="ref-cli-table"></table>
+            </div>
+          </div>
+        </section>
+
+        <section class="ref-section" id="ref-rules" aria-labelledby="h-ref-rules">
+          <h3 id="h-ref-rules"></h3>
+          <div class="ref-body">
+            <p id="ref-rules-intro"></p>
+            <div class="table-wrap" role="region" aria-label="Regras de análise" tabindex="0">
+              <table class="ref-table" id="ref-rules-table"></table>
+            </div>
+          </div>
+        </section>
+
+        <section class="ref-section" id="ref-hooks" aria-labelledby="h-ref-hooks">
+          <h3 id="h-ref-hooks"></h3>
+          <div class="ref-body">
+            <p id="ref-hooks-intro"></p>
+            <div class="table-wrap" role="region" aria-label="Integração por agente" tabindex="0">
+              <table class="ref-table" id="ref-hooks-table"></table>
+            </div>
+          </div>
+        </section>
+
+        <section class="ref-section" id="ref-quarantine" aria-labelledby="h-ref-quarantine">
+          <h3 id="h-ref-quarantine"></h3>
+          <div class="ref-body">
+            <div id="ref-quarantine-prose"></div>
+            <div class="table-wrap" role="region" aria-label="Bytes medidos e tokens estimados" tabindex="0">
+              <table class="ref-table" id="ref-quarantine-table"></table>
+            </div>
+            <div class="cmd-box">
+              <button type="button" class="copy-btn" aria-label="Copiar comando de custo">copiar</button>
+              <pre id="ref-cost-output"></pre>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+    </div>
+
+    <footer class="site-footer">
+      <span><span class="wm-box">skill</span>-opsec · SOPS</span>
+      <div class="footer-links">
+        <a href="https://github.com/lucavalente93/skill-opsec">GitHub</a>
+        <a href="./index.html">English</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="#top">início ↑</a>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./content.js"></script>
+  <script src="./content.pt-BR.js"></script>
+  <script src="./sops-mark.js"></script>
+  <script src="./specimens.js"></script>
+  <script src="./hero-ascii.js"></script>
+  <script>
+    (function () {
+      var links = [].slice.call(document.querySelectorAll('.doc-toc a[href^="#"]'));
+      var map = {};
+      links.forEach(function (a) { map[a.getAttribute('href').slice(1)] = a; });
+      if (!('IntersectionObserver' in window)) return;
+      var io = new IntersectionObserver(function (es) {
+        es.forEach(function (e) {
+          if (!e.isIntersecting || !map[e.target.id]) return;
+          links.forEach(function (a) { a.removeAttribute('aria-current'); });
+          map[e.target.id].setAttribute('aria-current', 'true');
+        });
+      }, { rootMargin: '-15% 0px -75% 0px' });
+      Object.keys(map).forEach(function (id) { var el = document.getElementById(id); if (el) io.observe(el); });
+    })();
+  </script>
+</body>
+</html>

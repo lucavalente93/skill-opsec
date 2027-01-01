@@ -1,0 +1,6 @@
+.vercel/
+/FUTURE_IMPLEMENTATIONS.md
+/sops-artwork-linkedin.jpg
+.shots/
+*.backup-*
+*.bak

@@ -1,6 +1,10 @@
 # skill-opsec (SOPS)
 
+**Public Beta · v0.1.0-beta.1**
+
 Stage, audit, and manage AI coding skills (`SKILL.md`, `references/`, `scripts/`) across agents. SOPS stages remote skills at a pinned Git commit, keeps inactive skills in a read-only vault, and provides optional runtime hooks for supported agents.
+
+The core workflow works end to end. Stage a skill at an exact commit, scan and inspect its files, then enable it, quarantine it, or bring it back later. The nine automated tests passed. This beta is an opportunity to validate SOPS across more real-world environments and agents, especially because runtime hook coverage varies by agent.
 
 - **Website:** [skill-opsec documentation](https://lucavalente93.github.io/skill-opsec/) · [HTML source](./docs/index.html)
 - **Agent Specification (`llms.txt`):** [`docs/llms.txt`](./docs/llms.txt)
